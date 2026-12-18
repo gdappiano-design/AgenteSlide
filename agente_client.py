@@ -3,16 +3,57 @@
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import google.auth
+from google.auth.exceptions import DefaultCredentialsError
 from google.auth.transport.requests import Request
 import requests
 from dotenv import load_dotenv
 
 CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
+
+
+def _find_gcloud_binary() -> str | None:
+    found = shutil.which("gcloud") or shutil.which("gcloud.cmd")
+    if found:
+        return found
+    local_app_data = os.getenv("LOCALAPPDATA", "")
+    candidates = [
+        Path(local_app_data) / "Google" / "Cloud SDK" / "google-cloud-sdk" / "bin" / "gcloud.cmd",
+        Path(r"C:\Program Files (x86)\Google\Cloud SDK\google-cloud-sdk\bin\gcloud.cmd"),
+        Path(r"C:\Program Files\Google\Cloud SDK\google-cloud-sdk\bin\gcloud.cmd"),
+    ]
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+    return None
+
+
+def _get_access_token(credentials: Any | None) -> str:
+    if credentials is not None:
+        if not credentials.valid:
+            credentials.refresh(Request())
+        return str(credentials.token)
+
+    gcloud_bin = _find_gcloud_binary()
+    if not gcloud_bin:
+        raise RuntimeError(
+            "Nessuna credenziale GCP trovata. Esegui 'gcloud auth application-default login' "
+            "oppure imposta GOOGLE_APPLICATION_CREDENTIALS."
+        )
+    token = subprocess.check_output(
+        [gcloud_bin, "auth", "print-access-token", "--quiet"],
+        text=True,
+    ).strip()
+    if not token:
+        raise RuntimeError("Impossibile ottenere il token da gcloud. Esegui 'gcloud auth login'.")
+    return token
 
 
 @dataclass
@@ -50,7 +91,10 @@ class VertexAgentClient:
         self.collection_id = collection_id
         self.assistant_id = assistant_id
         self.timeout = timeout
-        self._credentials, _ = google.auth.default(scopes=[CLOUD_PLATFORM_SCOPE])
+        try:
+            self._credentials, _ = google.auth.default(scopes=[CLOUD_PLATFORM_SCOPE])
+        except DefaultCredentialsError:
+            self._credentials = None
 
     @classmethod
     def from_env(cls) -> "VertexAgentClient":
@@ -79,10 +123,9 @@ class VertexAgentClient:
         )
 
     def _get_headers(self) -> dict[str, str]:
-        if not self._credentials.valid:
-            self._credentials.refresh(Request())
+        token = _get_access_token(self._credentials)
         return {
-            "Authorization": f"Bearer {self._credentials.token}",
+            "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
             "X-Goog-User-Project": self.project_id,
         }
@@ -154,8 +197,11 @@ class VertexAgentClient:
 
 def list_engines(project_id: str, location: str = "eu") -> list[dict[str, Any]]:
     """Elenca gli engine (APP_ID) disponibili nel progetto/location per facilitare il setup."""
-    credentials, _ = google.auth.default(scopes=[CLOUD_PLATFORM_SCOPE])
-    credentials.refresh(Request())
+    try:
+        credentials, _ = google.auth.default(scopes=[CLOUD_PLATFORM_SCOPE])
+    except DefaultCredentialsError:
+        credentials = None
+    token = _get_access_token(credentials)
     host = (
         "https://discoveryengine.googleapis.com"
         if location == "global"
@@ -168,7 +214,7 @@ def list_engines(project_id: str, location: str = "eu") -> list[dict[str, Any]]:
     resp = requests.get(
         url,
         headers={
-            "Authorization": f"Bearer {credentials.token}",
+            "Authorization": f"Bearer {token}",
             "X-Goog-User-Project": project_id,
         },
         timeout=30,
